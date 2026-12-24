@@ -16,10 +16,12 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
     QMainWindow,
     QMessageBox,
     QPushButton,
     QSpinBox,
+    QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -31,6 +33,8 @@ FORMAT_PRESETS = {
     "WAV (무손실 비압축)": ("wav", ["-c:a", "pcm_s16le"]),
     "M4A / AAC (256kbps)": ("m4a", ["-c:a", "aac", "-b:a", "256k"]),
 }
+
+AUDIO_EXTENSIONS = {".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".wma", ".opus"}
 
 
 def is_url(text: str) -> bool:
@@ -207,6 +211,7 @@ class ExtractWorker(QThread):
             "format": "bestaudio/best",
             "outtmpl": output_template,
             "noplaylist": True,
+            "extractor_args": {"youtube": {"player_client": ["android", "ios", "web"]}},
             "logger": QtYdlLogger(self.log_signal),
             "postprocessors": [
                 {
@@ -253,6 +258,67 @@ class ExtractWorker(QThread):
             )
 
 
+class BatchConvertWorker(QThread):
+    log_signal = Signal(str)
+    finished_signal = Signal(bool, str)
+
+    def __init__(
+        self,
+        files: list[str],
+        format_key: str,
+        same_folder: bool,
+        output_dir: str,
+    ):
+        super().__init__()
+        self.files = files
+        self.format_key = format_key
+        self.same_folder = same_folder
+        self.output_dir = output_dir
+
+    def run(self):
+        ext, ffmpeg_audio_args = FORMAT_PRESETS[self.format_key]
+        ffmpeg_bin = find_ffmpeg()
+        total = len(self.files)
+        success_count = 0
+        fail_count = 0
+
+        for idx, file_str in enumerate(self.files, start=1):
+            src = Path(file_str)
+            if not src.exists():
+                self.log_signal.emit(f"[{idx}/{total}] 건너뜀 (파일 없음): {src.name}")
+                fail_count += 1
+                continue
+
+            target_dir = src.parent if self.same_folder else Path(self.output_dir)
+            out_path = target_dir / f"{src.stem}.{ext}"
+            if out_path.resolve() == src.resolve():
+                out_path = target_dir / f"{src.stem}_converted.{ext}"
+
+            cmd = [ffmpeg_bin, "-y", "-i", str(src), "-vn", *ffmpeg_audio_args, str(out_path)]
+            self.log_signal.emit(f"[{idx}/{total}] 변환 중: {src.name} -> {out_path.name}")
+
+            try:
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                if result.returncode == 0:
+                    success_count += 1
+                else:
+                    fail_count += 1
+                    self.log_signal.emit(f"  [실패] {result.stderr.splitlines()[-1] if result.stderr else ''}")
+            except Exception as e:
+                fail_count += 1
+                self.log_signal.emit(f"  [오류] {e}")
+
+        msg = f"일괄 변환 완료! (성공: {success_count}개, 실패: {fail_count}개)"
+        self.log_signal.emit(f"\n{msg}")
+        self.finished_signal.emit(fail_count == 0, msg)
+
+
 class DropLineEdit(QLineEdit):
     def __init__(self, placeholder: str = ""):
         super().__init__()
@@ -275,14 +341,45 @@ class DropLineEdit(QLineEdit):
                 self.setText(urls[0].toString())
 
 
+class DropAudioListWidget(QListWidget):
+    files_dropped = Signal(list)
+
+    def __init__(self):
+        super().__init__()
+        self.setAcceptDrops(True)
+        self.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event):
+        paths = []
+        for url in event.mimeData().urls():
+            local_path = url.toLocalFile()
+            if local_path:
+                paths.append(local_path)
+        if paths:
+            self.files_dropped.emit(paths)
+
+
 class AudioExtractorWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("고음질 오디오 추출기 (파일 & 유튜브)")
-        self.setMinimumWidth(640)
+        self.setWindowTitle("고음질 오디오 추출기 & 일괄 변환기")
+        self.setMinimumWidth(660)
         self.settings = QSettings("AudioExtractor", "AudioExtractor")
         self.worker: ExtractWorker | None = None
         self.preview_worker: PreviewUrlWorker | None = None
+        self.batch_worker: BatchConvertWorker | None = None
 
         self.player = QMediaPlayer(self)
         self.audio_output = QAudioOutput(self)
@@ -299,8 +396,14 @@ class AudioExtractorWindow(QMainWindow):
         self._init_ui()
 
     def _init_ui(self):
-        central = QWidget()
-        layout = QVBoxLayout(central)
+        tabs = QTabWidget()
+        tabs.addTab(self._build_extract_tab(), "영상 / 유튜브 오디오 추출")
+        tabs.addTab(self._build_batch_tab(), "음원 일괄 변환")
+        self.setCentralWidget(tabs)
+
+    def _build_extract_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
         layout.setSpacing(12)
         layout.setContentsMargins(20, 20, 20, 20)
 
@@ -340,7 +443,6 @@ class AudioExtractorWindow(QMainWindow):
         end_row.addStretch()
         layout.addLayout(end_row)
 
-        # 초기 상태: 전체 구간 추출 체크됨 -> 시분초 비활성화
         self._on_full_extract_toggled(True)
 
         preview_row = QHBoxLayout()
@@ -383,10 +485,157 @@ class AudioExtractorWindow(QMainWindow):
         layout.addWidget(QLabel("진행 상태 로그"))
         self.log_box = QTextEdit()
         self.log_box.setReadOnly(True)
-        self.log_box.setMinimumHeight(180)
+        self.log_box.setMinimumHeight(160)
         layout.addWidget(self.log_box)
 
-        self.setCentralWidget(central)
+        return tab
+
+    def _build_batch_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setSpacing(12)
+        layout.setContentsMargins(20, 20, 20, 20)
+
+        layout.addWidget(QLabel("1. 변환할 음원 파일 목록 (드래그 앤 드롭 가능)"))
+        self.batch_list = DropAudioListWidget()
+        self.batch_list.setMinimumHeight(160)
+        self.batch_list.files_dropped.connect(self._add_batch_paths)
+        layout.addWidget(self.batch_list)
+
+        btn_row = QHBoxLayout()
+        add_files_btn = QPushButton("파일 추가")
+        add_files_btn.clicked.connect(self._browse_batch_files)
+        add_folder_btn = QPushButton("폴더 추가")
+        add_folder_btn.clicked.connect(self._browse_batch_folder)
+        remove_btn = QPushButton("선택 삭제")
+        remove_btn.clicked.connect(self._remove_selected_batch)
+        clear_btn = QPushButton("전체 비우기")
+        clear_btn.clicked.connect(self.batch_list.clear)
+        btn_row.addWidget(add_files_btn)
+        btn_row.addWidget(add_folder_btn)
+        btn_row.addWidget(remove_btn)
+        btn_row.addWidget(clear_btn)
+        layout.addLayout(btn_row)
+
+        layout.addWidget(QLabel("2. 변환할 음원 포맷"))
+        self.batch_format_combo = QComboBox()
+        self.batch_format_combo.addItems(list(FORMAT_PRESETS.keys()))
+        layout.addWidget(self.batch_format_combo)
+
+        folder_header = QHBoxLayout()
+        folder_header.addWidget(QLabel("3. 저장 위치"))
+        self.same_folder_chk = QCheckBox("원본과 같은 폴더에 저장")
+        self.same_folder_chk.setChecked(True)
+        self.same_folder_chk.toggled.connect(self._on_same_folder_toggled)
+        folder_header.addStretch()
+        folder_header.addWidget(self.same_folder_chk)
+        layout.addLayout(folder_header)
+
+        batch_out_row = QHBoxLayout()
+        default_out = str(Path.home() / "Downloads")
+        saved_out = str(self.settings.value("output_dir", default_out))
+        self.batch_output_input = QLineEdit(saved_out if os.path.isdir(saved_out) else default_out)
+        self.batch_out_btn = QPushButton("폴더 변경")
+        self.batch_out_btn.clicked.connect(self._browse_batch_output_dir)
+        batch_out_row.addWidget(self.batch_output_input)
+        batch_out_row.addWidget(self.batch_out_btn)
+        layout.addLayout(batch_out_row)
+        self._on_same_folder_toggled(True)
+
+        self.batch_convert_btn = QPushButton("일괄 변환 시작")
+        self.batch_convert_btn.setFixedHeight(40)
+        self.batch_convert_btn.clicked.connect(self._start_batch_convert)
+        layout.addWidget(self.batch_convert_btn)
+
+        layout.addWidget(QLabel("변환 진행 로그"))
+        self.batch_log_box = QTextEdit()
+        self.batch_log_box.setReadOnly(True)
+        self.batch_log_box.setMinimumHeight(140)
+        layout.addWidget(self.batch_log_box)
+
+        return tab
+
+    def _on_same_folder_toggled(self, checked: bool):
+        self.batch_output_input.setEnabled(not checked)
+        self.batch_out_btn.setEnabled(not checked)
+
+    def _add_batch_paths(self, paths: list[str]):
+        existing = {self.batch_list.item(i).text() for i in range(self.batch_list.count())}
+        for p in paths:
+            path_obj = Path(p)
+            if path_obj.is_dir():
+                for child in sorted(path_obj.iterdir()):
+                    if child.is_file() and child.suffix.lower() in AUDIO_EXTENSIONS:
+                        s = str(child)
+                        if s not in existing:
+                            self.batch_list.addItem(s)
+                            existing.add(s)
+            elif path_obj.is_file() and path_obj.suffix.lower() in AUDIO_EXTENSIONS:
+                s = str(path_obj)
+                if s not in existing:
+                    self.batch_list.addItem(s)
+                    existing.add(s)
+
+    def _browse_batch_files(self):
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "변환할 음원 파일 선택",
+            str(Path.home()),
+            "Audio Files (*.mp3 *.flac *.wav *.m4a *.aac *.ogg *.wma *.opus);;All Files (*)",
+        )
+        if files:
+            self._add_batch_paths(files)
+
+    def _browse_batch_folder(self):
+        dir_path = QFileDialog.getExistingDirectory(self, "음원 폴더 선택", str(Path.home()))
+        if dir_path:
+            self._add_batch_paths([dir_path])
+
+    def _remove_selected_batch(self):
+        for item in self.batch_list.selectedItems():
+            self.batch_list.takeItem(self.batch_list.row(item))
+
+    def _browse_batch_output_dir(self):
+        dir_path = QFileDialog.getExistingDirectory(
+            self, "저장 폴더 선택", self.batch_output_input.text()
+        )
+        if dir_path:
+            self.batch_output_input.setText(dir_path)
+
+    def _start_batch_convert(self):
+        count = self.batch_list.count()
+        if count == 0:
+            QMessageBox.warning(self, "목록 비어있음", "변환할 음원 파일을 먼저 추가해주세요.")
+            return
+
+        same_folder = self.same_folder_chk.isChecked()
+        output_dir = self.batch_output_input.text().strip()
+        if not same_folder and not os.path.isdir(output_dir):
+            QMessageBox.warning(self, "폴더 오류", "유효한 저장 폴더를 선택해주세요.")
+            return
+
+        files = [self.batch_list.item(i).text() for i in range(count)]
+        self.batch_log_box.clear()
+        self.batch_convert_btn.setEnabled(False)
+        self.batch_convert_btn.setText("일괄 변환 중...")
+
+        self.batch_worker = BatchConvertWorker(
+            files=files,
+            format_key=self.batch_format_combo.currentText(),
+            same_folder=same_folder,
+            output_dir=output_dir,
+        )
+        self.batch_worker.log_signal.connect(self.batch_log_box.append)
+        self.batch_worker.finished_signal.connect(self._on_batch_finished)
+        self.batch_worker.start()
+
+    def _on_batch_finished(self, success: bool, message: str):
+        self.batch_convert_btn.setEnabled(True)
+        self.batch_convert_btn.setText("일괄 변환 시작")
+        if success:
+            QMessageBox.information(self, "완료", message)
+        else:
+            QMessageBox.warning(self, "완료 (일부 실패)", message)
 
     def _on_full_extract_toggled(self, checked: bool):
         self.start_group.set_enabled(not checked)
