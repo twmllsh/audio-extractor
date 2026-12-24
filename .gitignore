@@ -1,0 +1,13 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+uv.lock
+
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+
+# macOS
+.DS_Store
