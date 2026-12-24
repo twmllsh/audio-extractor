@@ -6,7 +6,7 @@ from pathlib import Path
 
 import yt_dlp
 from yt_dlp.utils import download_range_func
-from PySide6.QtCore import QThread, QUrl, Signal
+from PySide6.QtCore import QSettings, QThread, QUrl, Signal
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QApplication,
@@ -127,6 +127,7 @@ class PreviewUrlWorker(QThread):
                 "quiet": True,
                 "no_warnings": True,
                 "noplaylist": True,
+                "extractor_args": {"youtube": {"player_client": ["android", "ios", "web"]}},
             }
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(self.url, download=False)
@@ -279,6 +280,7 @@ class AudioExtractorWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("고음질 오디오 추출기 (파일 & 유튜브)")
         self.setMinimumWidth(640)
+        self.settings = QSettings("AudioExtractor", "AudioExtractor")
         self.worker: ExtractWorker | None = None
         self.preview_worker: PreviewUrlWorker | None = None
 
@@ -354,13 +356,17 @@ class AudioExtractorWindow(QMainWindow):
         layout.addWidget(QLabel("3. 출력 음원 포맷"))
         self.format_combo = QComboBox()
         self.format_combo.addItems(list(FORMAT_PRESETS.keys()))
+        saved_format = self.settings.value("format_key", "")
+        if saved_format in FORMAT_PRESETS:
+            self.format_combo.setCurrentText(saved_format)
         layout.addWidget(self.format_combo)
 
         # 4. 저장 폴더
         layout.addWidget(QLabel("4. 저장 폴더"))
         out_row = QHBoxLayout()
         default_out = str(Path.home() / "Downloads")
-        self.output_input = QLineEdit(default_out)
+        saved_out = str(self.settings.value("output_dir", default_out))
+        self.output_input = QLineEdit(saved_out if os.path.isdir(saved_out) else default_out)
         out_btn = QPushButton("폴더 변경")
         out_btn.clicked.connect(self._browse_output_dir)
         out_row.addWidget(self.output_input)
@@ -402,6 +408,7 @@ class AudioExtractorWindow(QMainWindow):
         )
         if dir_path:
             self.output_input.setText(dir_path)
+            self.settings.setValue("output_dir", dir_path)
 
     def _start_preview(self):
         source = self.source_input.text().strip()
@@ -493,6 +500,9 @@ class AudioExtractorWindow(QMainWindow):
         if not os.path.isdir(output_dir):
             QMessageBox.warning(self, "폴더 오류", "유효한 저장 폴더를 선택해주세요.")
             return
+
+        self.settings.setValue("output_dir", output_dir)
+        self.settings.setValue("format_key", self.format_combo.currentText())
 
         self.log_box.clear()
         self.extract_btn.setEnabled(False)
