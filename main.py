@@ -4,6 +4,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+for _bin_dir in ("/opt/homebrew/bin", "/usr/local/bin"):
+    if os.path.isdir(_bin_dir) and _bin_dir not in os.environ.get("PATH", ""):
+        os.environ["PATH"] = f"{_bin_dir}:{os.environ.get('PATH', '')}"
+
 import yt_dlp
 from yt_dlp.utils import download_range_func
 from PySide6.QtCore import QSettings, QThread, QUrl, Signal
