@@ -1,0 +1,13 @@
+[project]
+name = "audio-extractor"
+version = "0.1.0"
+description = "고음질 오디오 추출기 (로컬 영상 파일 & 유튜브 URL 지원)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "PySide6>=6.6.0",
+    "yt-dlp>=2024.1.0",
+]
+
+[project.scripts]
+audio-extractor = "main:main"
