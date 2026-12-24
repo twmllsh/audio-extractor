@@ -4,7 +4,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QThread, QUrl, Signal
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -27,11 +28,47 @@ FORMAT_PRESETS = {
     "M4A / AAC (256kbps)": ("m4a", ["-c:a", "aac", "-b:a", "256k"]),
 }
 
-TIME_PATTERN = re.compile(r"^\d{2}:\d{2}:\d{2}(\.\d+)?$")
+TIME_PATTERN = re.compile(r"^(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?$")
 
 
 def is_url(text: str) -> bool:
     return text.startswith("http://") or text.startswith("https://")
+
+
+def parse_time_to_ms(time_str: str) -> int | None:
+    if not time_str:
+        return None
+    match = TIME_PATTERN.match(time_str)
+    if not match:
+        return None
+    hours, minutes, seconds, frac = match.groups()
+    total_ms = (int(hours) * 3600 + int(minutes) * 60 + int(seconds)) * 1000
+    if frac:
+        total_ms += int(frac.ljust(3, "0")[:3])
+    return total_ms
+
+
+class PreviewUrlWorker(QThread):
+    resolved_signal = Signal(bool, str)
+
+    def __init__(self, url: str):
+        super().__init__()
+        self.url = url
+
+    def run(self):
+        try:
+            result = subprocess.run(
+                ["yt-dlp", "-g", "-f", "bestaudio", self.url],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+            )
+            stream_url = result.stdout.strip().splitlines()[0]
+            self.resolved_signal.emit(True, stream_url)
+        except Exception as e:
+            self.resolved_signal.emit(False, f"미리듣기 스트림을 가져오지 못했습니다: {e}")
 
 
 class ExtractWorker(QThread):
@@ -166,6 +203,20 @@ class AudioExtractorWindow(QMainWindow):
         self.setWindowTitle("고음질 오디오 추출기 (파일 & 유튜브)")
         self.setMinimumWidth(620)
         self.worker: ExtractWorker | None = None
+        self.preview_worker: PreviewUrlWorker | None = None
+
+        self.player = QMediaPlayer(self)
+        self.audio_output = QAudioOutput(self)
+        self.player.setAudioOutput(self.audio_output)
+        self.audio_output.setVolume(1.0)
+
+        self.preview_start_ms: int = 0
+        self.preview_end_ms: int | None = None
+        self._pending_seek_on_load: bool = False
+
+        self.player.positionChanged.connect(self._on_player_position_changed)
+        self.player.mediaStatusChanged.connect(self._on_media_status_changed)
+
         self._init_ui()
 
     def _init_ui(self):
@@ -186,7 +237,7 @@ class AudioExtractorWindow(QMainWindow):
         source_row.addWidget(browse_btn)
         layout.addLayout(source_row)
 
-        # 2. 구간 지정
+        # 2. 구간 지정 및 미리듣기
         layout.addWidget(QLabel("2. 추출 구간 (비워두면 전체 추출, 형식: HH:MM:SS)"))
         time_row = QHBoxLayout()
         self.start_input = QLineEdit()
@@ -198,6 +249,15 @@ class AudioExtractorWindow(QMainWindow):
         time_row.addWidget(QLabel("종료:"))
         time_row.addWidget(self.end_input)
         layout.addLayout(time_row)
+
+        preview_row = QHBoxLayout()
+        self.preview_btn = QPushButton("▶ 구간 미리듣기")
+        self.preview_btn.clicked.connect(self._start_preview)
+        self.stop_preview_btn = QPushButton("■ 정지")
+        self.stop_preview_btn.clicked.connect(self._stop_preview)
+        preview_row.addWidget(self.preview_btn)
+        preview_row.addWidget(self.stop_preview_btn)
+        layout.addLayout(preview_row)
 
         # 3. 출력 포맷
         layout.addWidget(QLabel("3. 출력 음원 포맷"))
@@ -253,7 +313,86 @@ class AudioExtractorWindow(QMainWindow):
             return True
         return bool(TIME_PATTERN.match(text))
 
+    def _start_preview(self):
+        source = self.source_input.text().strip()
+        start_time = self.start_input.text().strip()
+        end_time = self.end_input.text().strip()
+
+        if not source:
+            QMessageBox.warning(self, "입력 오류", "영상 파일 또는 URL을 입력해주세요.")
+            return
+
+        if not self._validate_time(start_time) or not self._validate_time(end_time):
+            QMessageBox.warning(
+                self,
+                "시간 형식 오류",
+                "시간은 HH:MM:SS 형식(예: 00:01:10)으로 입력해주세요.",
+            )
+            return
+
+        self.preview_start_ms = parse_time_to_ms(start_time) or 0
+        self.preview_end_ms = parse_time_to_ms(end_time)
+
+        if self.preview_end_ms is not None and self.preview_end_ms <= self.preview_start_ms:
+            QMessageBox.warning(self, "구간 오류", "종료 시간은 시작 시간보다 커야 합니다.")
+            return
+
+        self.player.stop()
+
+        if is_url(source):
+            self.preview_btn.setEnabled(False)
+            self.preview_btn.setText("스트림 불러오는 중...")
+            self.log_box.append("미리듣기용 오디오 스트림을 가져오는 중...")
+            self.preview_worker = PreviewUrlWorker(source)
+            self.preview_worker.resolved_signal.connect(self._on_preview_url_resolved)
+            self.preview_worker.start()
+        else:
+            if not Path(source).exists():
+                QMessageBox.warning(self, "파일 오류", "입력 영상 파일을 찾을 수 없습니다.")
+                return
+            self._play_media_source(QUrl.fromLocalFile(source))
+
+    def _on_preview_url_resolved(self, success: bool, result: str):
+        self.preview_btn.setEnabled(True)
+        self.preview_btn.setText("▶ 구간 미리듣기")
+        if success:
+            self._play_media_source(QUrl(result))
+        else:
+            QMessageBox.critical(self, "미리듣기 실패", result)
+
+    def _play_media_source(self, qurl: QUrl):
+        self._pending_seek_on_load = True
+        self.player.setSource(qurl)
+        self.player.play()
+        self.log_box.append(
+            f"미리듣기 재생 시작 ({self.start_input.text().strip() or '00:00:00'} ~ "
+            f"{self.end_input.text().strip() or '끝'})"
+        )
+
+    def _on_media_status_changed(self, status):
+        if (
+            self._pending_seek_on_load
+            and status
+            in (
+                QMediaPlayer.MediaStatus.LoadedMedia,
+                QMediaPlayer.MediaStatus.BufferedMedia,
+            )
+        ):
+            self._pending_seek_on_load = False
+            if self.preview_start_ms > 0:
+                self.player.setPosition(self.preview_start_ms)
+
+    def _on_player_position_changed(self, position_ms: int):
+        if self.preview_end_ms is not None and position_ms >= self.preview_end_ms:
+            self.player.stop()
+            self.log_box.append("지정된 종료 시간에 도달하여 미리듣기를 정지했습니다.")
+
+    def _stop_preview(self):
+        self.player.stop()
+        self.log_box.append("미리듣기를 정지했습니다.")
+
     def _start_extraction(self):
+        self.player.stop()
         source = self.source_input.text().strip()
         start_time = self.start_input.text().strip()
         end_time = self.end_input.text().strip()
