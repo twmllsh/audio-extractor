@@ -1,6 +1,6 @@
-# 고음질 오디오 추출기 & 일괄 변환기 (macOS / uv)
+# 고음질 오디오 추출기 & 일괄 변환기 (macOS / Windows / uv)
 
-로컬 영상 파일 또는 유튜브 URL에서 원하는 구간의 오디오를 고음질로 추출하고, 여러 음원 파일을 원하는 포맷으로 일괄 변환할 수 있는 macOS용 데스크톱 프로그램입니다.
+로컬 영상 파일 또는 유튜브 URL에서 원하는 구간의 오디오를 고음질로 추출하고, 여러 음원 파일을 원하는 포맷으로 일괄 변환할 수 있는 데스크톱 프로그램입니다.
 
 ## 주요 기능
 
@@ -21,27 +21,48 @@
 
 ---
 
-## 1. 사전 준비 (macOS)
+## macOS에서 사용하기
 
+### 1. 사전 준비
 ```bash
-# FFmpeg 및 uv 설치 (Homebrew 필요)
 brew install ffmpeg uv
 ```
 
-## 2. 실행 방법
-
+### 2. 실행 방법
 ```bash
 git clone https://github.com/twmllsh/audio-extractor.git
 cd audio-extractor
 uv run main.py
 ```
 
-`uv`가 자동으로 가상환경과 필요한 패키지(`PySide6`, `yt-dlp`)를 설치한 뒤 실행합니다.
-
-## 3. macOS 앱(`.app`)으로 패키징하기
-
+### 3. macOS 앱(`.app`)으로 패키징하기
 ```bash
 uv run --with pyinstaller pyinstaller --windowed --name "AudioExtractor" main.py
 ```
-
 빌드가 완료되면 `dist/AudioExtractor.app` 파일을 `응용 프로그램(Applications)` 폴더로 옮겨서 일반 맥 앱처럼 실행할 수 있습니다.
+
+---
+
+## Windows에서 사용하기
+
+> PyInstaller는 실행한 OS에 맞는 실행 파일만 생성하므로, 윈도우용 `.exe` 파일은 윈도우 PC에서 빌드해야 합니다.
+
+### 1. 사전 준비 (PowerShell)
+```powershell
+winget install astral-sh.uv
+winget install Gyan.FFmpeg
+```
+*(설치 후 터미널을 한 번 껐다 켜주세요.)*
+
+### 2. 실행 방법
+```powershell
+git clone https://github.com/twmllsh/audio-extractor.git
+cd audio-extractor
+uv run main.py
+```
+
+### 3. Windows 실행 파일(`.exe`)로 패키징하기
+```powershell
+uv run --with pyinstaller pyinstaller --windowed --name "AudioExtractor" main.py
+```
+빌드가 완료되면 `dist\AudioExtractor\AudioExtractor.exe` 파일이 생성됩니다.
