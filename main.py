@@ -131,7 +131,6 @@ class PreviewUrlWorker(QThread):
                 "quiet": True,
                 "no_warnings": True,
                 "noplaylist": True,
-                "extractor_args": {"youtube": {"player_client": ["android", "ios", "web"]}},
             }
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(self.url, download=False)
@@ -211,7 +210,6 @@ class ExtractWorker(QThread):
             "format": "bestaudio/best",
             "outtmpl": output_template,
             "noplaylist": True,
-            "extractor_args": {"youtube": {"player_client": ["android", "ios", "web"]}},
             "logger": QtYdlLogger(self.log_signal),
             "postprocessors": [
                 {
