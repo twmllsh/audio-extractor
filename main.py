@@ -1,13 +1,14 @@
 import os
-import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QThread, QUrl, Signal
+from PySide6.QtCore import QThread, QTime, QUrl, Signal
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QHBoxLayout,
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QTextEdit,
+    QTimeEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -28,24 +30,27 @@ FORMAT_PRESETS = {
     "M4A / AAC (256kbps)": ("m4a", ["-c:a", "aac", "-b:a", "256k"]),
 }
 
-TIME_PATTERN = re.compile(r"^(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?$")
-
 
 def is_url(text: str) -> bool:
     return text.startswith("http://") or text.startswith("https://")
 
 
-def parse_time_to_ms(time_str: str) -> int | None:
-    if not time_str:
-        return None
-    match = TIME_PATTERN.match(time_str)
-    if not match:
-        return None
-    hours, minutes, seconds, frac = match.groups()
-    total_ms = (int(hours) * 3600 + int(minutes) * 60 + int(seconds)) * 1000
-    if frac:
-        total_ms += int(frac.ljust(3, "0")[:3])
-    return total_ms
+def find_ffmpeg() -> str:
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    for candidate in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+        if os.path.isfile(candidate):
+            return candidate
+    return "ffmpeg"
+
+
+def qtime_to_ms(t: QTime) -> int:
+    return (t.hour() * 3600 + t.minute() * 60 + t.second()) * 1000
+
+
+def qtime_to_str(t: QTime) -> str:
+    return t.toString("HH:mm:ss")
 
 
 class PreviewUrlWorker(QThread):
@@ -58,7 +63,7 @@ class PreviewUrlWorker(QThread):
     def run(self):
         try:
             result = subprocess.run(
-                ["yt-dlp", "-g", "-f", "bestaudio", self.url],
+                [sys.executable, "-m", "yt_dlp", "-g", "-f", "bestaudio", self.url],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -67,6 +72,9 @@ class PreviewUrlWorker(QThread):
             )
             stream_url = result.stdout.strip().splitlines()[0]
             self.resolved_signal.emit(True, stream_url)
+        except subprocess.CalledProcessError as e:
+            err = e.stderr.strip() or str(e)
+            self.resolved_signal.emit(False, f"미리듣기 스트림을 가져오지 못했습니다:\n{err}")
         except Exception as e:
             self.resolved_signal.emit(False, f"미리듣기 스트림을 가져오지 못했습니다: {e}")
 
@@ -79,6 +87,7 @@ class ExtractWorker(QThread):
         self,
         source: str,
         output_dir: str,
+        full_extract: bool,
         start_time: str,
         end_time: str,
         format_key: str,
@@ -86,8 +95,9 @@ class ExtractWorker(QThread):
         super().__init__()
         self.source = source.strip()
         self.output_dir = output_dir.strip()
-        self.start_time = start_time.strip()
-        self.end_time = end_time.strip()
+        self.full_extract = full_extract
+        self.start_time = start_time
+        self.end_time = end_time
         self.format_key = format_key
 
     def run(self):
@@ -102,7 +112,7 @@ class ExtractWorker(QThread):
             self.finished_signal.emit(
                 False,
                 f"실행 파일을 찾을 수 없습니다: {e}\n"
-                "FFmpeg 또는 yt-dlp가 설치되어 있는지 확인해주세요.",
+                "FFmpeg가 설치되어 있는지 확인해주세요 (brew install ffmpeg).",
             )
         except Exception as e:
             self.finished_signal.emit(False, f"오류 발생: {e}")
@@ -113,16 +123,12 @@ class ExtractWorker(QThread):
             self.finished_signal.emit(False, "입력 영상 파일을 찾을 수 없습니다.")
             return
 
-        suffix = ""
-        if self.start_time or self.end_time:
-            suffix = "_clip"
+        suffix = "" if self.full_extract else "_clip"
         output_path = Path(self.output_dir) / f"{input_path.stem}{suffix}.{ext}"
 
-        cmd = ["ffmpeg", "-y"]
-        if self.start_time:
-            cmd.extend(["-ss", self.start_time])
-        if self.end_time:
-            cmd.extend(["-to", self.end_time])
+        cmd = [find_ffmpeg(), "-y"]
+        if not self.full_extract:
+            cmd.extend(["-ss", self.start_time, "-to", self.end_time])
 
         cmd.extend(["-i", str(input_path), "-vn", *ffmpeg_audio_args, str(output_path)])
 
@@ -131,22 +137,29 @@ class ExtractWorker(QThread):
 
     def _extract_from_url(self, ext: str):
         output_template = str(Path(self.output_dir) / "%(title)s.%(ext)s")
+        ffmpeg_path = find_ffmpeg()
 
         cmd = [
-            "yt-dlp",
+            sys.executable,
+            "-m",
+            "yt_dlp",
             "-x",
             "--audio-format",
             ext,
             "--audio-quality",
             "0",
+            "--ffmpeg-location",
+            str(Path(ffmpeg_path).parent) if os.path.isabs(ffmpeg_path) else "",
             "-o",
             output_template,
         ]
+        # 빈 --ffmpeg-location 인자 제거
+        if not os.path.isabs(ffmpeg_path):
+            idx = cmd.index("--ffmpeg-location")
+            del cmd[idx : idx + 2]
 
-        if self.start_time or self.end_time:
-            start = self.start_time if self.start_time else "00:00:00"
-            end = self.end_time if self.end_time else "inf"
-            cmd.extend(["--download-sections", f"*{start}-{end}"])
+        if not self.full_extract:
+            cmd.extend(["--download-sections", f"*{self.start_time}-{self.end_time}"])
 
         cmd.append(self.source)
 
@@ -238,16 +251,30 @@ class AudioExtractorWindow(QMainWindow):
         layout.addLayout(source_row)
 
         # 2. 구간 지정 및 미리듣기
-        layout.addWidget(QLabel("2. 추출 구간 (비워두면 전체 추출, 형식: HH:MM:SS)"))
+        section_header = QHBoxLayout()
+        section_header.addWidget(QLabel("2. 추출 구간 설정 (시:분:초)"))
+        self.full_extract_chk = QCheckBox("전체 구간 추출")
+        self.full_extract_chk.setChecked(False)
+        self.full_extract_chk.toggled.connect(self._on_full_extract_toggled)
+        section_header.addStretch()
+        section_header.addWidget(self.full_extract_chk)
+        layout.addLayout(section_header)
+
         time_row = QHBoxLayout()
-        self.start_input = QLineEdit()
-        self.start_input.setPlaceholderText("시작 시간 (예: 00:01:10)")
-        self.end_input = QLineEdit()
-        self.end_input.setPlaceholderText("종료 시간 (예: 00:02:30)")
+        self.start_time_edit = QTimeEdit(QTime(0, 0, 0))
+        self.start_time_edit.setDisplayFormat("HH:mm:ss")
+        self.start_time_edit.setMinimumWidth(130)
+
+        self.end_time_edit = QTimeEdit(QTime(0, 1, 0))
+        self.end_time_edit.setDisplayFormat("HH:mm:ss")
+        self.end_time_edit.setMinimumWidth(130)
+
         time_row.addWidget(QLabel("시작:"))
-        time_row.addWidget(self.start_input)
+        time_row.addWidget(self.start_time_edit)
+        time_row.addSpacing(16)
         time_row.addWidget(QLabel("종료:"))
-        time_row.addWidget(self.end_input)
+        time_row.addWidget(self.end_time_edit)
+        time_row.addStretch()
         layout.addLayout(time_row)
 
         preview_row = QHBoxLayout()
@@ -291,6 +318,10 @@ class AudioExtractorWindow(QMainWindow):
 
         self.setCentralWidget(central)
 
+    def _on_full_extract_toggled(self, checked: bool):
+        self.start_time_edit.setEnabled(not checked)
+        self.end_time_edit.setEnabled(not checked)
+
     def _browse_file(self):
         file_path, _ = QFileDialog.getOpenFileName(
             self,
@@ -308,34 +339,24 @@ class AudioExtractorWindow(QMainWindow):
         if dir_path:
             self.output_input.setText(dir_path)
 
-    def _validate_time(self, text: str) -> bool:
-        if not text:
-            return True
-        return bool(TIME_PATTERN.match(text))
-
     def _start_preview(self):
         source = self.source_input.text().strip()
-        start_time = self.start_input.text().strip()
-        end_time = self.end_input.text().strip()
-
         if not source:
             QMessageBox.warning(self, "입력 오류", "영상 파일 또는 URL을 입력해주세요.")
             return
 
-        if not self._validate_time(start_time) or not self._validate_time(end_time):
-            QMessageBox.warning(
-                self,
-                "시간 형식 오류",
-                "시간은 HH:MM:SS 형식(예: 00:01:10)으로 입력해주세요.",
-            )
-            return
+        if self.full_extract_chk.isChecked():
+            self.preview_start_ms = 0
+            self.preview_end_ms = None
+        else:
+            start_qtime = self.start_time_edit.time()
+            end_qtime = self.end_time_edit.time()
+            self.preview_start_ms = qtime_to_ms(start_qtime)
+            self.preview_end_ms = qtime_to_ms(end_qtime)
 
-        self.preview_start_ms = parse_time_to_ms(start_time) or 0
-        self.preview_end_ms = parse_time_to_ms(end_time)
-
-        if self.preview_end_ms is not None and self.preview_end_ms <= self.preview_start_ms:
-            QMessageBox.warning(self, "구간 오류", "종료 시간은 시작 시간보다 커야 합니다.")
-            return
+            if self.preview_end_ms <= self.preview_start_ms:
+                QMessageBox.warning(self, "구간 오류", "종료 시간은 시작 시간보다 커야 합니다.")
+                return
 
         self.player.stop()
 
@@ -364,10 +385,13 @@ class AudioExtractorWindow(QMainWindow):
         self._pending_seek_on_load = True
         self.player.setSource(qurl)
         self.player.play()
-        self.log_box.append(
-            f"미리듣기 재생 시작 ({self.start_input.text().strip() or '00:00:00'} ~ "
-            f"{self.end_input.text().strip() or '끝'})"
-        )
+        if self.full_extract_chk.isChecked():
+            self.log_box.append("미리듣기 재생 시작 (전체 구간)")
+        else:
+            self.log_box.append(
+                f"미리듣기 재생 시작 ({qtime_to_str(self.start_time_edit.time())} ~ "
+                f"{qtime_to_str(self.end_time_edit.time())})"
+            )
 
     def _on_media_status_changed(self, status):
         if (
@@ -394,20 +418,20 @@ class AudioExtractorWindow(QMainWindow):
     def _start_extraction(self):
         self.player.stop()
         source = self.source_input.text().strip()
-        start_time = self.start_input.text().strip()
-        end_time = self.end_input.text().strip()
         output_dir = self.output_input.text().strip()
+        full_extract = self.full_extract_chk.isChecked()
 
         if not source:
             QMessageBox.warning(self, "입력 오류", "영상 파일 또는 URL을 입력해주세요.")
             return
 
-        if not self._validate_time(start_time) or not self._validate_time(end_time):
-            QMessageBox.warning(
-                self,
-                "시간 형식 오류",
-                "시간은 HH:MM:SS 형식(예: 00:01:10)으로 입력해주세요.",
-            )
+        start_str = qtime_to_str(self.start_time_edit.time())
+        end_str = qtime_to_str(self.end_time_edit.time())
+
+        if not full_extract and qtime_to_ms(self.end_time_edit.time()) <= qtime_to_ms(
+            self.start_time_edit.time()
+        ):
+            QMessageBox.warning(self, "구간 오류", "종료 시간은 시작 시간보다 커야 합니다.")
             return
 
         if not os.path.isdir(output_dir):
@@ -421,8 +445,9 @@ class AudioExtractorWindow(QMainWindow):
         self.worker = ExtractWorker(
             source=source,
             output_dir=output_dir,
-            start_time=start_time,
-            end_time=end_time,
+            full_extract=full_extract,
+            start_time=start_str,
+            end_time=end_str,
             format_key=self.format_combo.currentText(),
         )
         self.worker.log_signal.connect(self._append_log)
