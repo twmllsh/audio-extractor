@@ -10,9 +10,10 @@ for _bin_dir in ("/opt/homebrew/bin", "/usr/local/bin"):
 
 import yt_dlp
 from yt_dlp.utils import download_range_func
-from PySide6.QtCore import QSettings, QThread, QUrl, Signal
+from PySide6.QtCore import QSettings, QThread, QUrl, Signal, Qt
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
+    QSlider,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -92,6 +93,12 @@ def find_ffmpeg() -> str:
         if os.path.isfile(candidate):
             return candidate
     return "ffmpeg"
+def format_ms(ms: int) -> str:
+    total_sec = max(0, ms // 1000)
+    h = total_sec // 3600
+    m = (total_sec % 3600) // 60
+    s = total_sec % 60
+    return f"{h:02d}:{m:02d}:{s:02d}"
 
 
 class TimeSpinGroup(QHBoxLayout):
@@ -123,6 +130,8 @@ class TimeSpinGroup(QHBoxLayout):
         self.addWidget(self.sec_spin)
         self.addWidget(QLabel("초"))
 
+        self.player.durationChanged.connect(self._on_duration_changed)
+        
     def set_enabled(self, enabled: bool):
         self.hour_spin.setEnabled(enabled)
         self.min_spin.setEnabled(enabled)
@@ -487,6 +496,16 @@ class AudioExtractorWindow(QMainWindow):
         self._on_full_extract_toggled(True)
 
         preview_row = QHBoxLayout()
+        seek_row = QHBoxLayout()
+        self.seek_slider = QSlider(Qt.Orientation.Horizontal)
+        self.seek_slider.setRange(0, 0)
+        self.seek_slider.sliderMoved.connect(self._on_slider_moved)
+        self.time_label = QLabel("00:00:00 / 00:00:00")
+        self.time_label.setMinimumWidth(130)
+        seek_row.addWidget(self.seek_slider)
+        seek_row.addWidget(self.time_label)
+        layout.addLayout(seek_row)
+        
         self.preview_btn = QPushButton("▶ 구간 미리듣기")
         self.preview_btn.clicked.connect(self._start_preview)
         self.stop_preview_btn = QPushButton("■ 정지")
@@ -822,8 +841,21 @@ class AudioExtractorWindow(QMainWindow):
             QMessageBox.information(self, "완료", message)
         else:
             QMessageBox.critical(self, "실패", message)
+    def _on_duration_changed(self, duration_ms: int):
+        self.seek_slider.setRange(0, duration_ms)
+        self.time_label.setText(f"{format_ms(self.player.position())} / {format_ms(duration_ms)}")
 
+    def _on_slider_moved(self, position_ms: int):
+        self.player.setPosition(position_ms)
+        self.time_label.setText(f"{format_ms(position_ms)} / {format_ms(self.player.duration())}")
 
+    def _on_player_position_changed(self, position_ms: int):
+        if not self.seek_slider.isSliderDown():
+            self.seek_slider.setValue(position_ms)
+        self.time_label.setText(f"{format_ms(position_ms)} / {format_ms(self.player.duration())}")
+        if self.preview_end_ms is not None and position_ms >= self.preview_end_ms:
+            self.player.stop()
+            self.log_box.append("지정된 종료 시간에 도달하여 미리듣기를 정지했습니다.")
 def main():
     app = QApplication(sys.argv)
     window = AudioExtractorWindow()
