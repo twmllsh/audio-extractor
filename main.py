@@ -685,9 +685,9 @@ class AudioExtractorWindow(QMainWindow):
     def _browse_file(self):
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            "영상 파일 선택",
+            "영상 또는 음원 파일 선택",
             str(Path.home()),
-            "Video Files (*.mp4 *.mov *.mkv *.avi *.webm *.m4v);;All Files (*)",
+            "Media Files (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.mp3 *.flac *.wav *.m4a *.aac *.ogg);;Video Files (*.mp4 *.mov *.mkv *.avi *.webm *.m4v);;Audio Files (*.mp3 *.flac *.wav *.m4a *.aac *.ogg);;All Files (*)",
         )
         if file_path:
             self.source_input.setText(file_path)
