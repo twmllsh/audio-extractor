@@ -130,7 +130,7 @@ class TimeSpinGroup(QHBoxLayout):
         self.addWidget(self.sec_spin)
         self.addWidget(QLabel("초"))
 
-        self.player.durationChanged.connect(self._on_duration_changed)
+        
         
     def set_enabled(self, enabled: bool):
         self.hour_spin.setEnabled(enabled)
@@ -430,7 +430,7 @@ class AudioExtractorWindow(QMainWindow):
         self.worker: ExtractWorker | None = None
         self.preview_worker: PreviewUrlWorker | None = None
         self.batch_worker: BatchConvertWorker | None = None
-
+        
         self.player = QMediaPlayer(self)
         self.audio_output = QAudioOutput(self)
         self.player.setAudioOutput(self.audio_output)
@@ -441,6 +441,7 @@ class AudioExtractorWindow(QMainWindow):
         self._pending_seek_on_load: bool = False
 
         self.player.positionChanged.connect(self._on_player_position_changed)
+        self.player.durationChanged.connect(self._on_duration_changed)
         self.player.mediaStatusChanged.connect(self._on_media_status_changed)
 
         self._init_ui()
