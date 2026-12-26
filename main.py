@@ -40,6 +40,45 @@ FORMAT_PRESETS = {
 
 AUDIO_EXTENSIONS = {".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".wma", ".opus"}
 
+FORMAT_PRESETS = {
+    "MP3 (320kbps 고음질)": ("mp3", ["-c:a", "libmp3lame", "-b:a", "320k"]),
+    "FLAC (무손실)": ("flac", ["-c:a", "flac"]),
+    "WAV (무손실 비압축)": ("wav", ["-c:a", "pcm_s16le"]),
+    "M4A / AAC (256kbps)": ("m4a", ["-c:a", "aac", "-b:a", "256k"]),
+    "아이폰 벨소리 (.m4r)": ("m4r", ["-c:a", "aac", "-b:a", "256k", "-f", "mp4"]),
+    "안드로이드 벨소리 (.mp3)": ("mp3", ["-c:a", "libmp3lame", "-b:a", "320k"]),
+}
+
+def _extract_from_url(self, ext: str):
+    output_template = str(Path(self.output_dir) / "%(title)s.%(ext)s")
+    ffmpeg_path = find_ffmpeg()
+    ydl_codec = "m4a" if ext == "m4r" else ext
+
+    def _rename_m4r_hook(d):
+        if ext == "m4r" and d.get("status") == "finished":
+            filepath = d.get("info_dict", {}).get("filepath")
+            if filepath and filepath.endswith(".m4a") and os.path.exists(filepath):
+                m4r_path = filepath[:-4] + ".m4r"
+                os.replace(filepath, m4r_path)
+                self.log_signal.emit(f"아이폰 벨소리 변환 완료: {m4r_path}")
+
+        ydl_opts = {
+            "format": "bestaudio/best",
+            "outtmpl": output_template,
+            "noplaylist": True,
+            "logger": QtYdlLogger(self.log_signal),
+            "postprocessor_hooks": [_rename_m4r_hook],
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": ydl_codec,
+                    "preferredquality": "0",
+                }
+            ],
+        }
+
+
+
 
 def is_url(text: str) -> bool:
     return text.startswith("http://") or text.startswith("https://")
